@@ -1,9 +1,13 @@
-name: Android Release Build & GitHub Release
+name: Android CI & Release Build
 
 on:
   push:
     tags:
       - 'v*'
+    branches:
+      - main
+      - master
+  pull_request:
     branches:
       - main
       - master
@@ -18,7 +22,7 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Build APK and Create GitHub Release
+    name: Build, Test & Publish Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -27,82 +31,136 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Java Development Kit (JDK 17)
+      - name: Set up Java Development Kit (JDK 21)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK Licenses & Install Components
+        run: |
+          set +e
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" "build-tools;36.0.0" "platforms;android-36" "platforms;android-30" || true
+          sdkmanager "platforms;android-36.1" || echo "::notice::platforms;android-36.1 optional or resolved by AGP"
+          set -e
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Accept Android SDK Licenses & Install Platforms
-        run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "platforms;android-36" "platforms;android-30" "build-tools;36.0.0" || true
-
       - name: Prepare Secrets Configuration (.env)
         run: |
           if [ ! -f .env ]; then
-            touch .env
-            echo "GEMINI_API_KEY=" >> .env
+            if [ -f .env.example ]; then
+              cp .env.example .env
+            else
+              touch .env
+            fi
+            grep -q "^GEMINI_API_KEY=" .env || echo "GEMINI_API_KEY=" >> .env
           fi
 
-      - name: Setup Keystore for APK Signing
+      - name: Configure Debug & Release Signing Keystores
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "${{ secrets.SIGNING_KEYSTORE_BASE64 }}" ]; then
-            echo "${{ secrets.SIGNING_KEYSTORE_BASE64 }}" | base64 --decode > my-upload-key.jks
-            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> $GITHUB_ENV
-            echo "STORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> $GITHUB_ENV
-          elif [ -f ".system_secure_core_keystore/upload.jks" ]; then
-            echo "Using system secure core keystore from repository..."
-            cp .system_secure_core_keystore/upload.jks my-upload-key.jks
-            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> $GITHUB_ENV
-            echo "STORE_PASSWORD=Tv@Map9#Xz8!Secure_AndroidTV2026" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=Tv@Map9#Xz8!Secure_AndroidTV2026" >> $GITHUB_ENV
-          else
-            echo "Generating fallback upload key..."
+          set -e
+          # Ensure debug.keystore exists for unit tests & debug config evaluation
+          if [ ! -f "${GITHUB_WORKSPACE}/debug.keystore" ]; then
+            if [ -f "${GITHUB_WORKSPACE}/debug.keystore.base64" ]; then
+              base64 --decode "${GITHUB_WORKSPACE}/debug.keystore.base64" > "${GITHUB_WORKSPACE}/debug.keystore" || true
+            fi
+          fi
+          if [ ! -s "${GITHUB_WORKSPACE}/debug.keystore" ]; then
             keytool -genkeypair -v \
-              -keystore my-upload-key.jks \
+              -keystore "${GITHUB_WORKSPACE}/debug.keystore" \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          # Configure release upload keystore
+          KEYSTORE_DEST="${GITHUB_WORKSPACE}/my-upload-key.jks"
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
+            echo "::notice::Using SIGNING_KEYSTORE_BASE64 from GitHub Secrets."
+            echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_DEST"
+            chmod 600 "$KEYSTORE_DEST"
+            echo "KEYSTORE_PATH=$KEYSTORE_DEST" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+          elif [ -f ".system_secure_core_keystore/upload.jks" ]; then
+            echo "::notice::Using system secure core keystore from repository."
+            cp .system_secure_core_keystore/upload.jks "$KEYSTORE_DEST"
+            chmod 600 "$KEYSTORE_DEST"
+            echo "KEYSTORE_PATH=$KEYSTORE_DEST" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=${KEYSTORE_PASSWORD:-Tv@Map9#Xz8!Secure_AndroidTV2026}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${KEY_PASSWORD:-Tv@Map9#Xz8!Secure_AndroidTV2026}" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No keystore secret or file found. Generating fallback signing key..."
+            FALLBACK_PASS="Tv@Map9#Xz8!Secure_AndroidTV2026"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_DEST" \
               -alias upload \
               -keyalg RSA \
               -keysize 2048 \
               -sigalg SHA256withRSA \
               -validity 10000 \
-              -storepass "Tv@Map9#Xz8!Secure_AndroidTV2026" \
-              -keypass "Tv@Map9#Xz8!Secure_AndroidTV2026" \
+              -storepass "$FALLBACK_PASS" \
+              -keypass "$FALLBACK_PASS" \
               -dname "CN=android tv os apps, OU=System Secure Core, O=Android TV OS, L=Dhaka, ST=Dhaka, C=BD"
-            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> $GITHUB_ENV
-            echo "STORE_PASSWORD=Tv@Map9#Xz8!Secure_AndroidTV2026" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=Tv@Map9#Xz8!Secure_AndroidTV2026" >> $GITHUB_ENV
+            chmod 600 "$KEYSTORE_DEST"
+            echo "KEYSTORE_PATH=$KEYSTORE_DEST" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$FALLBACK_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$FALLBACK_PASS" >> "$GITHUB_ENV"
           fi
 
       - name: Make Gradlew Executable
         run: chmod +x ./gradlew
 
-      - name: Compile and Build Release APK via AGP
-        run: |
-          ./gradlew assembleRelease --stacktrace --no-daemon
+      - name: Run Unit & Robolectric Tests
+        run: ./gradlew testDebugUnitTest --stacktrace --no-daemon
 
-      - name: Verify and Locate Generated Release APK
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Assemble Release APK via Gradle
+        env:
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ env.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ env.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --stacktrace --no-daemon
+
+      - name: Verify and Package Release APK
         id: find_apk
         run: |
-          APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" -not -name "*unaligned*" | head -n 1)
+          set -e
+          APK_FILE=$(find app/build/outputs/apk/release -type f -name "*.apk" -not -name "*unaligned*" | head -n 1)
           if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
-            echo "::error::Release APK was not generated!"
+            echo "::error::Release APK was not generated in app/build/outputs/apk/release/"
             exit 1
           fi
-          echo "Found release APK: $APK_FILE"
-          
+          echo "Found generated release APK: $APK_FILE"
+
           OUTPUT_APK="TV-Google-Map-v1.0.0.0.apk"
           cp "$APK_FILE" "$OUTPUT_APK"
-          echo "apk_path=$OUTPUT_APK" >> $GITHUB_OUTPUT
+          ls -lh "$OUTPUT_APK"
+          echo "apk_path=$OUTPUT_APK" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -113,42 +171,48 @@ jobs:
 
       - name: Determine Release Tag
         id: release_tag
+        if: github.event_name != 'pull_request'
         run: |
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
           else
             TAG_NAME="v1.0.0.0-build-${{ github.run_number }}"
           fi
-          echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Publish Direct GitHub Release with APK
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         with:
           tag_name: ${{ steps.release_tag.outputs.tag_name }}
           name: "TV Google Map ${{ steps.release_tag.outputs.tag_name }} (Version 1.0.0.0)"
           body: |
             ## 📺 TV Google Map - Android TV Edition
-            
-            **অ্যাপ্লিকেশন তথ্য:**
+
+            **অ্যাপ্লিকেশন তথ্য ও ফিচারসমূহ:**
             - **অ্যাপের নাম:** TV Google Map
             - **ভার্সন নেম:** 1.0.0.0
             - **ভার্সন কোড:** 1
-            - **মিনিমাম এসডিকে:** 24 (Android 7.0)
-            - **টার্গেট এসডিকে:** 30 (Android 11)
-            - **কম্পাইল এসডিকে:** 36 (AGP 9.1 / Jetpack Compose)
+            - **ম্যাপ ও স্ট্রিট ভিউ:**
+              - **Satellite View** (অরবিটাল স্যাটেলাইট ভিউ), **Standard**, **Terrain** এবং **Night Cyber** ভিউ
+              - **Interactive TV Street View** — রিমোট কন্ট্রোলের ▲ (সামনে হাঁটা), ▼ (পিছনে হাঁটা), ◀/▶ (ডানে-বামে মোড় নেওয়া) চাপ দিয়ে ধরে রেখে রাস্তা ঘুরে দেখার সুবিধা
+              - **Smart Location Search** — অনলাইন গ্লোবাল সার্চ, কো-অর্ডিনেট জাম্প, ফেভারিট বুকমার্ক ও নিকটস্থ লোকেশন ডিসট্যান্স
             - **টিভি কনফিগারেশন:**
-              - `android.software.leanback` (required="true")
-              - `android.hardware.touchscreen` (required="false")
-              - ফুল রিমোট কন্ট্রোল ডি-প্যাড নেভিগেশন ও প্যান মোড
-              - সার্চ অন টিভি গুগল ম্যাপ (কার্সার পড়তেই অটো কিবোর্ড ওপেন)
-              - রেস্তোরাঁ, কফি, শপ, সুপারমার্কেট, শোরুম শর্টকাট
-              - কারেন্ট লোকেশন টোস্ট নোটিফিকেশন
-            
+              - `android.software.leanback` (`required="true"`)
+              - `android.hardware.touchscreen` (`required="false"`)
+              - কাস্টম Android TV লঞ্চার ব্যানার ও আইকন
+
             **APK ডাউনলোড:**
             নিচের Assets সেকশন থেকে `${{ steps.find_apk.outputs.apk_path }}` ডাউনলোড করে আপনার টিভিতে সরাসরি ইনস্টল করতে পারেন।
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: ${{ steps.find_apk.outputs.apk_path }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Secure Cleanup of Temporary Keystores
+        if: always()
+        run: |
+          rm -f "$GITHUB_WORKSPACE/my-upload-key.jks"
+          echo "Cleaned up temporary keystore files."

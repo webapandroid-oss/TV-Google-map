@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Leanback TV Software Requirement -->
     <uses-feature
         android:name="android.software.leanback"
         android:required="true" />
@@ -9,8 +10,30 @@
         android:name="android.hardware.touchscreen"
         android:required="false" />
 
+    <!-- Location Hardware Features (marked required="false" for Android TV OS compatibility) -->
+    <uses-feature
+        android:name="android.hardware.location"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.location.gps"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.location.network"
+        android:required="false" />
+
+    <!-- Internet & Network State Permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!--
+        Location Permissions:
+        Used directly by the app to determine the Android TV location,
+        display the user's current location on the map, and discover
+        nearby places including:
+        - Coffee & Cafes (কফি)
+        - Restaurants (রেস্টুরেন্ট)
+        - Shops, Supermarkets, Showrooms & other places (এবং অন্যান্য জায়গা খোঁজার ক্ষেত্রে)
+    -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
@@ -25,7 +48,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication">
         <activity
-            android:name=".MainActivity"
+            android:name="com.android.app.tvmap.MainActivity"
             android:banner="@drawable/tv_banner"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize"
             android:exported="true"
