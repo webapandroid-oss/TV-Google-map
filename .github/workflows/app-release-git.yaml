@@ -1,4 +1,4 @@
-name: Android 5-Step Low-RAM Release Build
+name: Android Release Build & GitHub Release
 
 on:
   push:
@@ -22,710 +22,110 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: 5-Step Sequential APK Build & Release
+    name: Build & Release Android TV APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Set up Java Development Kit (JDK 21)
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK & Build Tools
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Minimal Android SDK Components & Toolchain
+      - name: Accept Android SDK Licenses & Pre-install SDK
         run: |
-          set -e
+          set +o pipefail
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platform-tools" "build-tools;35.0.1" "platforms;android-36"
+          set -o pipefail
+          sdkmanager --install "platform-tools" "build-tools;36.0.0" "platforms;android-36.1" || true
 
-          BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
-          ANDROID_JAR="${ANDROID_HOME}/platforms/android-36/android.jar"
-          if [ ! -f "$ANDROID_JAR" ]; then
-            ANDROID_JAR=$(find "${ANDROID_HOME}/platforms" -name "android.jar" | sort -V | tail -n 1)
-          fi
+      - name: Make Gradle Wrapper Executable
+        run: chmod +x gradlew
 
-          WORK_DIR="${GITHUB_WORKSPACE}/build_work"
-          TOOLS_DIR="${WORK_DIR}/tools"
-          mkdir -p "$WORK_DIR" "$TOOLS_DIR"
+      - name: Set up Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
 
-          echo "BUILD_TOOLS_DIR=$BUILD_TOOLS_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_JAR=$ANDROID_JAR" >> "$GITHUB_ENV"
-          echo "WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
-          echo "TOOLS_DIR=$TOOLS_DIR" >> "$GITHUB_ENV"
-
-          # Download standalone Kotlin 2.2.10 compiler & Compose compiler plugin
-          curl -fSL -o "${TOOLS_DIR}/kotlin-compiler.zip" \
-            "https://github.com/JetBrains/kotlin/releases/download/v2.2.10/kotlin-compiler-2.2.10.zip"
-          unzip -q "${TOOLS_DIR}/kotlin-compiler.zip" -d "${TOOLS_DIR}"
-          rm -f "${TOOLS_DIR}/kotlin-compiler.zip"
-          KOTLIN_HOME="${TOOLS_DIR}/kotlinc"
-          chmod +x "${KOTLIN_HOME}/bin/kotlinc"
-          echo "KOTLIN_HOME=$KOTLIN_HOME" >> "$GITHUB_ENV"
-
-          if [ -f "${KOTLIN_HOME}/lib/compose-compiler-plugin.jar" ]; then
-            COMPOSE_PLUGIN="${KOTLIN_HOME}/lib/compose-compiler-plugin.jar"
-          else
-            curl -fSL -o "${TOOLS_DIR}/kotlin-compose-compiler-plugin-2.2.10.jar" \
-              "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compose-compiler-plugin/2.2.10/kotlin-compose-compiler-plugin-2.2.10.jar"
-            COMPOSE_PLUGIN="${TOOLS_DIR}/kotlin-compose-compiler-plugin-2.2.10.jar"
-          fi
-          echo "COMPOSE_PLUGIN=$COMPOSE_PLUGIN" >> "$GITHUB_ENV"
-
-          # Download lightweight Coursier CLI for low-RAM dependency fetching
-          curl -fSL -o "${TOOLS_DIR}/cs.gz" \
-            "https://github.com/coursier/coursier/releases/latest/download/cs-x86_64-pc-linux.gz" \
-            || curl -fSL -o "${TOOLS_DIR}/cs.gz" \
-            "https://github.com/coursier/launchers/raw/master/cs-x86_64-pc-linux.gz"
-          gzip -df "${TOOLS_DIR}/cs.gz"
-          chmod +x "${TOOLS_DIR}/cs"
-
-      - name: Resolve & Extract Dependencies (Low-RAM, No Gradle)
-        run: |
-          set -e
-          DEPS_DIR="${WORK_DIR}/deps"
-          RAW_AAR_DIR="${DEPS_DIR}/aars"
-          JARS_DIR="${DEPS_DIR}/jars"
-          AAR_RES_DIR="${DEPS_DIR}/aar_res"
-          SERVICES_DIR="${WORK_DIR}/meta_inf_services"
-          mkdir -p "$DEPS_DIR" "$RAW_AAR_DIR" "$JARS_DIR" "$AAR_RES_DIR" "$SERVICES_DIR"
-
-          CS="${TOOLS_DIR}/cs"
-
-          # Fetch JAR and AAR artifacts using Coursier (low memory footprint)
-          "$CS" fetch \
-            -r https://dl.google.com/dl/android/maven2 \
-            -r central \
-            -A jar,aar,bundle \
-            androidx.activity:activity-compose:1.10.1 \
-            androidx.core:core-ktx:1.18.0 \
-            androidx.lifecycle:lifecycle-runtime-ktx-android:2.8.7 \
-            androidx.lifecycle:lifecycle-runtime-compose-android:2.8.7 \
-            androidx.lifecycle:lifecycle-viewmodel-compose-android:2.8.7 \
-            androidx.lifecycle:lifecycle-viewmodel-android:2.8.7 \
-            androidx.lifecycle:lifecycle-runtime-android:2.8.7 \
-            androidx.lifecycle:lifecycle-common-jvm:2.8.7 \
-            androidx.compose.ui:ui-android:1.7.0 \
-            androidx.compose.ui:ui-graphics-android:1.7.0 \
-            androidx.compose.ui:ui-text-android:1.7.0 \
-            androidx.compose.ui:ui-unit-android:1.7.0 \
-            androidx.compose.ui:ui-geometry-android:1.7.0 \
-            androidx.compose.ui:ui-util-android:1.7.0 \
-            androidx.compose.ui:ui-tooling-preview-android:1.7.0 \
-            androidx.compose.foundation:foundation-android:1.7.0 \
-            androidx.compose.foundation:foundation-layout-android:1.7.0 \
-            androidx.compose.animation:animation-android:1.7.0 \
-            androidx.compose.animation:animation-core-android:1.7.0 \
-            androidx.compose.runtime:runtime-android:1.7.0 \
-            androidx.compose.runtime:runtime-saveable-android:1.7.0 \
-            androidx.compose.material:material-icons-core-android:1.7.0 \
-            androidx.compose.material:material-icons-extended-android:1.7.0 \
-            androidx.compose.material:material-ripple-android:1.7.0 \
-            androidx.compose.material3:material3-android:1.3.0 \
-            io.coil-kt:coil-compose:2.7.0 \
-            com.squareup.retrofit2:retrofit:2.12.0 \
-            com.squareup.retrofit2:converter-moshi:2.12.0 \
-            com.squareup.moshi:moshi-kotlin:1.15.2 \
-            com.squareup.okhttp3:okhttp:4.10.0 \
-            com.squareup.okhttp3:logging-interceptor:4.10.0 \
-            org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2 \
-            org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2 \
-            org.jetbrains.kotlin:kotlin-stdlib:2.2.10 \
-            org.jetbrains.kotlin:kotlin-reflect:2.2.10 \
-            > "${DEPS_DIR}/artifacts.txt"
-
-          # Resolve any KMP Gradle .module variants (available-at) missed by POM-only traversal
-          python3 - << 'PYEOF'
-          import json, os, subprocess, urllib.request, xml.etree.ElementTree as ET
-
-          deps_dir = os.environ["WORK_DIR"] + "/deps"
-          cs_bin = os.environ["TOOLS_DIR"] + "/cs"
-          with open(os.path.join(deps_dir, "artifacts.txt")) as f:
-              artifacts = [line.strip() for line in f if line.strip()]
-
-          seen_coords = set()
-          extra_coords = []
-
-          def check_module(url_base, group, module, version):
-              mod_url = f"{url_base}/{group.replace('.', '/')}/{module}/{version}/{module}-{version}.module"
-              try:
-                  with urllib.request.urlopen(mod_url, timeout=10) as resp:
-                      data = json.loads(resp.read().decode("utf-8"))
-              except Exception:
-                  return []
-              found = []
-              for v in data.get("variants", []):
-                  attrs = v.get("attributes", {})
-                  usage = attrs.get("org.gradle.usage", "")
-                  ptype = attrs.get("org.jetbrains.kotlin.platform.type", "")
-                  if usage in ("java-runtime", "java-api") and ptype in ("androidJvm", "jvm", ""):
-                      avail = v.get("available-at")
-                      if avail:
-                          coord = f"{avail['group']}:{avail['module']}:{avail['version']}"
-                          found.append(coord)
-              return found
-
-          # Check KMP POM-only dependencies referenced in initial fetch
-          for path in artifacts:
-              if not path.endswith(".jar") and not path.endswith(".aar"):
-                  continue
-              pom_path = path.rsplit(".", 1)[0] + ".pom"
-              if os.path.exists(pom_path):
-                  try:
-                      tree = ET.parse(pom_path)
-                      root = tree.getroot()
-                      ns = {"m": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
-                      def txt(tag):
-                          el = root.find(f"m:{tag}" if ns else tag, ns)
-                          return el.text.strip() if el is not None and el.text else ""
-                      g, a, v = txt("groupId"), txt("artifactId"), txt("version")
-                      if g and a and v:
-                          seen_coords.add(f"{g}:{a}:{v}")
-                  except Exception:
-                      pass
-
-          # Explicitly ensure KMP AndroidX base variants are resolved if referenced transitively
-          candidate_kmp = [
-              "androidx.collection:collection-jvm:1.4.4",
-              "androidx.annotation:annotation-jvm:1.9.1",
-              "androidx.savedstate:savedstate-android:1.2.1",
-              "androidx.savedstate:savedstate-ktx:1.2.1",
-              "androidx.lifecycle:lifecycle-process:2.8.7",
-              "androidx.core:core:1.18.0",
-              "com.squareup.okio:okio-jvm:3.9.0",
-          ]
-          for c in candidate_kmp:
-              if c not in seen_coords:
-                  extra_coords.append(c)
-
-          if extra_coords:
-              cmd = [
-                  cs_bin, "fetch",
-                  "-r", "https://dl.google.com/dl/android/maven2",
-                  "-r", "central",
-                  "-A", "jar,aar,bundle",
-              ] + extra_coords
-              out = subprocess.check_output(cmd, text=True)
-              for line in out.splitlines():
-                  p = line.strip()
-                  if p and p not in artifacts:
-                      artifacts.append(p)
-
-          with open(os.path.join(deps_dir, "artifacts_all.txt"), "w") as f:
-              for a in sorted(set(artifacts)):
-                  f.write(a + "\n")
-          PYEOF
-
-          # Extract AARs (classes.jar, res/, AndroidManifest.xml, META-INF/services) & copy JARs
-          python3 - << 'PYEOF'
-          import hashlib, os, shutil, xml.etree.ElementTree as ET, zipfile
-
-          work_dir = os.environ["WORK_DIR"]
-          deps_dir = os.path.join(work_dir, "deps")
-          jars_dir = os.path.join(deps_dir, "jars")
-          aar_res_dir = os.path.join(deps_dir, "aar_res")
-          aar_manifests_dir = os.path.join(deps_dir, "aar_manifests")
-          services_dir = os.path.join(work_dir, "meta_inf_services")
-          os.makedirs(aar_manifests_dir, exist_ok=True)
-
-          with open(os.path.join(deps_dir, "artifacts_all.txt")) as f:
-              paths = [line.strip() for line in f if line.strip()]
-
-          aar_packages = []
-          seen_jar_names = set()
-
-          def copy_services(zf):
-              for name in zf.namelist():
-                  if name.startswith("META-INF/services/") and not name.endswith("/"):
-                      svc_name = name[len("META-INF/services/"):]
-                      if "/" in svc_name:
-                          continue
-                      content = zf.read(name).decode("utf-8", errors="ignore")
-                      dst = os.path.join(services_dir, svc_name)
-                      existing = set()
-                      if os.path.exists(dst):
-                          with open(dst, "r", encoding="utf-8") as ef:
-                              existing = {l.strip() for l in ef if l.strip()}
-                      for line in content.splitlines():
-                          line = line.strip()
-                          if line and not line.startswith("#"):
-                              existing.add(line)
-                      with open(dst, "w", encoding="utf-8") as wf:
-                          for line in sorted(existing):
-                              wf.write(line + "\n")
-
-          for idx, path in enumerate(paths):
-              if not os.path.exists(path):
-                  continue
-              base = os.path.basename(path)
-              if path.endswith(".jar"):
-                  out_name = base
-                  if out_name in seen_jar_names:
-                      h = hashlib.md5(path.encode()).hexdigest()[:6]
-                      out_name = f"{h}_{base}"
-                  seen_jar_names.add(out_name)
-                  shutil.copy2(path, os.path.join(jars_dir, out_name))
-                  try:
-                      with zipfile.ZipFile(path, "r") as zf:
-                          copy_services(zf)
-                  except Exception:
-                      pass
-              elif path.endswith(".aar"):
-                  tag = f"{idx:03d}_{base[:-4]}"
-                  with zipfile.ZipFile(path, "r") as zf:
-                      copy_services(zf)
-                      for member in zf.namelist():
-                          if member == "classes.jar" or (member.startswith("libs/") and member.endswith(".jar")):
-                              jar_out = f"{tag}_{os.path.basename(member)}"
-                              with open(os.path.join(jars_dir, jar_out), "wb") as jf:
-                                  jf.write(zf.read(member))
-                          elif member.startswith("res/") and not member.endswith("/"):
-                              rel = member[len("res/"):]
-                              dst = os.path.join(aar_res_dir, tag, rel)
-                              os.makedirs(os.path.dirname(dst), exist_ok=True)
-                              with open(dst, "wb") as rf:
-                                  rf.write(zf.read(member))
-                          elif member == "AndroidManifest.xml":
-                              m_bytes = zf.read(member)
-                              m_dst = os.path.join(aar_manifests_dir, f"{tag}_AndroidManifest.xml")
-                              with open(m_dst, "wb") as mf:
-                                  mf.write(m_bytes)
-                              try:
-                                  root = ET.fromstring(m_bytes)
-                                  pkg = root.attrib.get("package", "").strip()
-                                  if pkg and pkg not in aar_packages:
-                                      aar_packages.append(pkg)
-                              except Exception:
-                                  pass
-
-          with open(os.path.join(deps_dir, "aar_packages.txt"), "w") as pf:
-              for pkg in aar_packages:
-                  pf.write(pkg + "\n")
-          print(f"Prepared {len(os.listdir(jars_dir))} JARs and {len(aar_packages)} AAR packages.")
-          PYEOF
-
-      # =========================================================================
-      # STEP 1: Convert all .kt classes in app/src/main/kotlin -> .class files
-      # Compiled sequentially one by one to keep runner RAM usage minimal.
-      # =========================================================================
-      - name: "Step 1: Compile Kotlin (.kt) Sources Sequentially to .class"
-        run: |
-          set -e
-          CLASSES_DIR="${WORK_DIR}/classes"
-          mkdir -p "$CLASSES_DIR"
-
-          DEP_CP=$(find "${WORK_DIR}/deps/jars" -name "*.jar" | sort | tr '\n' ':')
-
-          ORDERED_FILES=(
-            "app/src/main/kotlin/com/android/app/tvmap/model/TvMapModel.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/ui/theme/Color.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/ui/theme/Type.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/ui/theme/Theme.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/ui/components/TvComponents.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/ui/map/TvMapCanvas.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/ui/map/TvStreetViewCanvas.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/viewmodel/TvMapViewModel.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/ui/screens/TvMapScreen.kt"
-            "app/src/main/kotlin/com/android/app/tvmap/MainActivity.kt"
-          )
-
-          compiled_list=""
-          compile_one() {
-            local kt_file="$1"
-            echo "[Step 1] Compiling ${kt_file} -> .class"
-            "${KOTLIN_HOME}/bin/kotlinc" \
-              -J-Xmx512m \
-              -jvm-target 11 \
-              -module-name tvmap \
-              -Xplugin="${COMPOSE_PLUGIN}" \
-              -classpath "${CLASSES_DIR}:${ANDROID_JAR}:${DEP_CP}" \
-              -d "${CLASSES_DIR}" \
-              "${kt_file}"
-            compiled_list="${compiled_list}|${kt_file}|"
-          }
-
-          for f in "${ORDERED_FILES[@]}"; do
-            if [ -f "$f" ]; then
-              compile_one "$f"
-            fi
-          done
-
-          # Compile any newly added .kt files not in the ordered list
-          while IFS= read -r extra_kt; do
-            if [[ "$compiled_list" != *"|${extra_kt}|"* ]]; then
-              compile_one "$extra_kt"
-            fi
-          done < <(find app/src/main/kotlin -type f -name "*.kt" | sort)
-
-          CLASS_COUNT=$(find "$CLASSES_DIR" -type f -name "*.class" | wc -l)
-          echo "[Step 1] Completed! Generated ${CLASS_COUNT} .class files."
-          test "$CLASS_COUNT" -gt 0
-
-      # =========================================================================
-      # STEP 2: Convert .class files to .dex (classes.dex, classes2.dex, ... multidex)
-      # using D8 with native multidex support (--min-api 24).
-      # =========================================================================
-      - name: "Step 2: Convert .class Files to Multidex .dex via D8"
-        run: |
-          set -e
-          CLASSES_DIR="${WORK_DIR}/classes"
-          DEX_DIR="${WORK_DIR}/dex"
-          DEDUP_DIR="${WORK_DIR}/dedup_jars"
-          mkdir -p "$DEX_DIR" "$DEDUP_DIR"
-
-          # Package compiled app .class files into app_classes.jar
-          jar cf "${WORK_DIR}/app_classes.jar" -C "$CLASSES_DIR" .
-
-          # Deduplicate dependency .class entries across JARs so D8 never sees duplicate types
-          python3 - << 'PYEOF'
-          import glob, os, zipfile
-
-          work_dir = os.environ["WORK_DIR"]
-          jars_dir = os.path.join(work_dir, "deps", "jars")
-          dedup_jar = os.path.join(work_dir, "dedup_jars", "deps_merged.jar")
-
-          seen_entries = set()
-          # Keep app classes authoritative
-          with zipfile.ZipFile(os.path.join(work_dir, "app_classes.jar"), "r") as az:
-              for name in az.namelist():
-                  if name.endswith(".class"):
-                      seen_entries.add(name)
-
-          with zipfile.ZipFile(dedup_jar, "w", compression=zipfile.ZIP_DEFLATED) as out_z:
-              for jp in sorted(glob.glob(os.path.join(jars_dir, "*.jar"))):
-                  try:
-                      with zipfile.ZipFile(jp, "r") as in_z:
-                          for info in in_z.infolist():
-                              name = info.filename
-                              if not name.endswith(".class"):
-                                  continue
-                              if name == "module-info.class" or name.endswith("/module-info.class"):
-                                  continue
-                              if name in seen_entries:
-                                  continue
-                              seen_entries.add(name)
-                              out_z.writestr(name, in_z.read(name))
-                  except Exception as e:
-                      print(f"Skipping unreadable jar {jp}: {e}")
-          print(f"Deduplicated {len(seen_entries)} total class entries for D8.")
-          PYEOF
-
-          D8_JAR="${BUILD_TOOLS_DIR}/lib/d8.jar"
-          if [ -f "$D8_JAR" ]; then
-            java -Xmx768m -cp "$D8_JAR" com.android.tools.r8.D8 \
-              --release \
-              --min-api 24 \
-              --lib "${ANDROID_JAR}" \
-              --output "${DEX_DIR}" \
-              "${WORK_DIR}/app_classes.jar" \
-              "${DEDUP_DIR}/deps_merged.jar"
-          else
-            JAVA_OPTS="-Xmx768m" "${BUILD_TOOLS_DIR}/d8" \
-              --release \
-              --min-api 24 \
-              --lib "${ANDROID_JAR}" \
-              --output "${DEX_DIR}" \
-              "${WORK_DIR}/app_classes.jar" \
-              "${DEDUP_DIR}/deps_merged.jar"
-          fi
-
-          echo "[Step 2] Multidex .dex files generated:"
-          ls -lh "${DEX_DIR}"/classes*.dex
-          test -f "${DEX_DIR}/classes.dex"
-
-      # =========================================================================
-      # STEP 3: Compile all res/ resources & AndroidManifest.xml with AAPT2
-      # Produces compiled binary AndroidManifest.xml, resources.arsc, and compiled res/.
-      # =========================================================================
-      - name: "Step 3: Compile Resources & AndroidManifest.xml with AAPT2"
-        run: |
-          set -e
-          AAPT2="${BUILD_TOOLS_DIR}/aapt2"
-          COMPILED_RES_DIR="${WORK_DIR}/compiled_res"
-          COMPILED_AAR_RES_DIR="${WORK_DIR}/compiled_aar_res"
-          LINK_DIR="${WORK_DIR}/linked"
-          AAPT_OUT_DIR="${WORK_DIR}/aapt_out"
-          R_SRC_DIR="${WORK_DIR}/r_src"
-          R_CLASSES_DIR="${WORK_DIR}/r_classes"
-          R_DEX_DIR="${WORK_DIR}/r_dex"
-          MANIFEST_DIR="${WORK_DIR}/manifest"
-
-          mkdir -p "$COMPILED_RES_DIR" "$COMPILED_AAR_RES_DIR" "$LINK_DIR" "$AAPT_OUT_DIR" "$R_SRC_DIR" "$R_CLASSES_DIR" "$R_DEX_DIR" "$MANIFEST_DIR"
-
-          # 3a. Compile app/src/main/res resources sequentially
-          echo "[Step 3a] Compiling app/src/main/res files one by one..."
-          while IFS= read -r res_file; do
-            "$AAPT2" compile --no-crunch "$res_file" -o "$COMPILED_RES_DIR"
-          done < <(find app/src/main/res -type f | sort)
-
-          # 3b. Compile AAR resources sequentially
-          echo "[Step 3b] Compiling AndroidX / Compose AAR resources..."
-          if [ -d "${WORK_DIR}/deps/aar_res" ]; then
-            for pkg_res in "${WORK_DIR}/deps/aar_res"/*; do
-              if [ -d "$pkg_res" ]; then
-                pkg_tag=$(basename "$pkg_res")
-                mkdir -p "${COMPILED_AAR_RES_DIR}/${pkg_tag}"
-                while IFS= read -r aar_res_file; do
-                  "$AAPT2" compile --no-crunch "$aar_res_file" -o "${COMPILED_AAR_RES_DIR}/${pkg_tag}" || true
-                done < <(find "$pkg_res" -type f | sort)
-              fi
-            done
-          fi
-
-          # 3c. Prepare AndroidManifest.xml with package, SDK versions, and AAR providers
-          python3 - << 'PYEOF'
-          import glob, os, re, xml.etree.ElementTree as ET
-
-          work_dir = os.environ["WORK_DIR"]
-          with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
-              gradle_txt = f.read()
-
-          def find_val(pattern, default):
-              m = re.search(pattern, gradle_txt)
-              return m.group(1) if m else default
-
-          app_id = find_val(r'applicationId\s*=\s*"([^"]+)"', "com.aistudio.tvgooglemap.tvapp")
-          min_sdk = find_val(r'minSdk\s*=\s*(\d+)', "24")
-          target_sdk = find_val(r'targetSdk\s*=\s*(\d+)', "30")
-          ver_code = find_val(r'versionCode\s*=\s*(\d+)', "1")
-          ver_name = find_val(r'versionName\s*=\s*"([^"]+)"', "1.0.0.0")
-
-          with open(os.path.join(work_dir, "build_meta.env"), "w") as mf:
-              mf.write(f"APP_ID={app_id}\nMIN_SDK={min_sdk}\nTARGET_SDK={target_sdk}\nVERSION_CODE={ver_code}\nVERSION_NAME={ver_name}\n")
-
-          ANDROID_NS = "http://schemas.android.com/apk/res/android"
-          ET.register_namespace("android", ANDROID_NS)
-          ET.register_namespace("tools", "http://schemas.android.com/tools")
-
-          tree = ET.parse("app/src/main/AndroidManifest.xml")
-          root = tree.getroot()
-          root.attrib["package"] = app_id
-
-          app_el = root.find("application")
-          existing_names = set()
-          if app_el is not None:
-              for child in app_el:
-                  n = child.attrib.get(f"{{{ANDROID_NS}}}name", "")
-                  if n:
-                      existing_names.add(n)
-
-              for aar_m in sorted(glob.glob(os.path.join(work_dir, "deps/aar_manifests/*_AndroidManifest.xml"))):
-                  try:
-                      raw = open(aar_m, "r", encoding="utf-8").read().replace("${applicationId}", app_id)
-                      ar = ET.fromstring(raw)
-                      a_app = ar.find("application")
-                      if a_app is not None:
-                          for child in a_app:
-                              if child.tag in ("provider", "service", "receiver", "meta-data"):
-                                  cname = child.attrib.get(f"{{{ANDROID_NS}}}name", "")
-                                  if cname and cname not in existing_names:
-                                      existing_names.add(cname)
-                                      app_el.append(child)
-                  except Exception:
-                      pass
-
-          out_manifest = os.path.join(work_dir, "manifest", "AndroidManifest.xml")
-          tree.write(out_manifest, encoding="utf-8", xml_declaration=True)
-          print(f"Prepared manifest for {app_id} (minSdk={min_sdk}, targetSdk={target_sdk}, version={ver_name})")
-          PYEOF
-
-          source "${WORK_DIR}/build_meta.env"
-
-          # 3d. Build AAPT2 link argfile (manifest + binary XML + resources.arsc)
-          ARGFILE="${LINK_DIR}/aapt2_args.txt"
-          {
-            echo "-I"
-            echo "${ANDROID_JAR}"
-            echo "--manifest"
-            echo "${MANIFEST_DIR}/AndroidManifest.xml"
-            echo "--min-sdk-version"
-            echo "${MIN_SDK}"
-            echo "--target-sdk-version"
-            echo "${TARGET_SDK}"
-            echo "--version-code"
-            echo "${VERSION_CODE}"
-            echo "--version-name"
-            echo "${VERSION_NAME}"
-            echo "--auto-add-overlay"
-            echo "--java"
-            echo "${R_SRC_DIR}"
-            echo "-o"
-            echo "${LINK_DIR}/resources_linked.apk"
-
-            if [ -s "${WORK_DIR}/deps/aar_packages.txt" ]; then
-              EXTRA_PKGS=$(paste -sd: "${WORK_DIR}/deps/aar_packages.txt")
-              echo "--extra-packages"
-              echo "${EXTRA_PKGS}"
-            fi
-
-            find "${COMPILED_AAR_RES_DIR}" -type f -name "*.flat" | sort | while read -r fl; do
-              echo "-R"
-              echo "$fl"
-            done
-
-            find "${COMPILED_RES_DIR}" -type f -name "*.flat" | sort | while read -r fl; do
-              echo "-R"
-              echo "$fl"
-            done
-          } > "$ARGFILE"
-
-          echo "[Step 3c] Linking resources and compiling binary AndroidManifest.xml..."
-          "$AAPT2" link @"$ARGFILE"
-
-          # Unpack compiled binary AndroidManifest.xml, resources.arsc, and compiled res/
-          unzip -q -o "${LINK_DIR}/resources_linked.apk" -d "${AAPT_OUT_DIR}"
-
-          echo "[Step 3] Compiled artifacts ready:"
-          ls -lh "${AAPT_OUT_DIR}/AndroidManifest.xml" "${AAPT_OUT_DIR}/resources.arsc"
-
-          # Compile generated R.java classes and convert to supplemental multidex for AndroidX runtime IDs
-          R_FILES=$(find "$R_SRC_DIR" -name "*.java")
-          if [ -n "$R_FILES" ]; then
-            echo "[Step 3d] Compiling generated R.java -> R.class -> supplemental dex..."
-            find "$R_SRC_DIR" -name "*.java" > "${WORK_DIR}/r_sources.txt"
-            javac --release 11 -d "$R_CLASSES_DIR" @"${WORK_DIR}/r_sources.txt"
-            jar cf "${WORK_DIR}/r_classes.jar" -C "$R_CLASSES_DIR" .
-            D8_JAR="${BUILD_TOOLS_DIR}/lib/d8.jar"
-            if [ -f "$D8_JAR" ]; then
-              java -Xmx512m -cp "$D8_JAR" com.android.tools.r8.D8 \
-                --release --min-api "$MIN_SDK" --lib "$ANDROID_JAR" \
-                --output "$R_DEX_DIR" "${WORK_DIR}/r_classes.jar"
-            else
-              JAVA_OPTS="-Xmx512m" "${BUILD_TOOLS_DIR}/d8" \
-                --release --min-api "$MIN_SDK" --lib "$ANDROID_JAR" \
-                --output "$R_DEX_DIR" "${WORK_DIR}/r_classes.jar"
-            fi
-          fi
-
-      # =========================================================================
-      # STEP 4: Pack classes*.dex, resources.arsc, compiled AndroidManifest.xml,
-      # compiled res/ into APK, align with zipalign, and sign (v2 + v3) with JKS.
-      # =========================================================================
-      - name: "Step 4: Pack APK & Sign (v2 + v3) with Repository JKS Key"
+      - name: Prepare Keystores for Release Signing
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 || secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SECRET_STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
-          set -e
-          APK_DIR="${WORK_DIR}/apk"
-          mkdir -p "$APK_DIR"
+          set -euo pipefail
 
-          UNALIGNED_APK="${APK_DIR}/app-unaligned.apk"
-          ALIGNED_APK="${APK_DIR}/app-aligned.apk"
-          SIGNED_APK="${APK_DIR}/app-signed.apk"
+          # Restore debug.keystore from base64 if not present (ignored by .gitignore)
+          if [ ! -f "debug.keystore" ] && [ -f "debug.keystore.base64" ]; then
+            base64 --decode debug.keystore.base64 > debug.keystore
+            echo "CREATED_DEBUG_KEYSTORE=true" >> "$GITHUB_ENV"
+          fi
 
-          echo "[Step 4a] Packing classes*.dex, resources.arsc, binary AndroidManifest.xml, and res/ into APK..."
-          python3 - << 'PYEOF'
-          import glob, os, zipfile
-
-          work_dir = os.environ["WORK_DIR"]
-          aapt_out = os.path.join(work_dir, "aapt_out")
-          dex_dir = os.path.join(work_dir, "dex")
-          r_dex_dir = os.path.join(work_dir, "r_dex")
-          services_dir = os.path.join(work_dir, "meta_inf_services")
-          unaligned_apk = os.path.join(work_dir, "apk", "app-unaligned.apk")
-
-          uncompressed_exts = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".ogg", ".mp3", ".mp4")
-
-          with zipfile.ZipFile(unaligned_apk, "w") as apk:
-              # 1. Compiled binary AndroidManifest.xml
-              manifest_path = os.path.join(aapt_out, "AndroidManifest.xml")
-              apk.write(manifest_path, "AndroidManifest.xml", compress_type=zipfile.ZIP_DEFLATED)
-
-              # 2. resources.arsc (MUST be uncompressed for Android R+ / targetSdk 30+)
-              arsc_path = os.path.join(aapt_out, "resources.arsc")
-              apk.write(arsc_path, "resources.arsc", compress_type=zipfile.ZIP_STORED)
-
-              # 3. Compiled res/ directory
-              res_root = os.path.join(aapt_out, "res")
-              if os.path.isdir(res_root):
-                  for root, _, files in os.walk(res_root):
-                      for fname in sorted(files):
-                          full_p = os.path.join(root, fname)
-                          arc_p = os.path.relpath(full_p, aapt_out).replace(os.sep, "/")
-                          ctype = zipfile.ZIP_STORED if fname.lower().endswith(uncompressed_exts) else zipfile.ZIP_DEFLATED
-                          apk.write(full_p, arc_p, compress_type=ctype)
-
-              # 4. Multidex files (classes.dex, classes2.dex, classes3.dex, ...)
-              dex_files = sorted(
-                  glob.glob(os.path.join(dex_dir, "classes*.dex")),
-                  key=lambda p: (0 if os.path.basename(p) == "classes.dex" else int(os.path.basename(p)[7:-4]))
-              )
-              if os.path.isdir(r_dex_dir):
-                  r_dex = sorted(glob.glob(os.path.join(r_dex_dir, "classes*.dex")))
-                  dex_files.extend(r_dex)
-
-              for i, dex_path in enumerate(dex_files, start=1):
-                  dex_name = "classes.dex" if i == 1 else f"classes{i}.dex"
-                  print(f"  Packing {dex_name} ({os.path.getsize(dex_path)} bytes)")
-                  apk.write(dex_path, dex_name, compress_type=zipfile.ZIP_DEFLATED)
-
-              # 5. META-INF/services/ required by Coroutines / Coil / OkHttp
-              if os.path.isdir(services_dir):
-                  for svc in sorted(os.listdir(services_dir)):
-                      svc_path = os.path.join(services_dir, svc)
-                      if os.path.isfile(svc_path):
-                          apk.write(svc_path, f"META-INF/services/{svc}", compress_type=zipfile.ZIP_DEFLATED)
-
-          print(f"Packed unaligned APK: {unaligned_apk}")
-          PYEOF
-
-          echo "[Step 4b] Aligning APK with zipalign..."
-          "${BUILD_TOOLS_DIR}/zipalign" -p -f -v 4 "$UNALIGNED_APK" "$ALIGNED_APK" > /dev/null
-
-          # Resolve repository .jks keystore
-          KEYSTORE_DEST="${WORK_DIR}/release-upload.jks"
+          KEYSTORE_DEST="${RUNNER_TEMP}/release-upload.jks"
           if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
             echo "::notice::Using SIGNING_KEYSTORE_BASE64 from GitHub Secrets."
-            echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_DEST"
-            STORE_PASS="${KEYSTORE_PASSWORD}"
-            KEY_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_DEST"
+            STORE_PASS="${SECRET_STORE_PASS}"
+            KEY_PASS="${SECRET_KEY_PASS:-$SECRET_STORE_PASS}"
+            if [ -z "$STORE_PASS" ]; then
+              echo "::error::SIGNING_KEYSTORE_BASE64 is set, but KEYSTORE_PASSWORD / STORE_PASSWORD secret is missing!"
+              exit 1
+            fi
           elif [ -f ".system_secure_core_keystore/upload.jks" ]; then
             echo "::notice::Using JKS keystore from .system_secure_core_keystore/upload.jks."
-            cp .system_secure_core_keystore/upload.jks "$KEYSTORE_DEST"
-            STORE_PASS="${KEYSTORE_PASSWORD:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
-            KEY_PASS="${KEY_PASSWORD:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
+            cp ".system_secure_core_keystore/upload.jks" "$KEYSTORE_DEST"
+            STORE_PASS="${SECRET_STORE_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
+            KEY_PASS="${SECRET_KEY_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
           else
-            echo "::error::No JKS keystore found in .system_secure_core_keystore/upload.jks or secrets!"
+            echo "::error::No release keystore found in secrets or .system_secure_core_keystore/upload.jks!"
             exit 1
           fi
+
           chmod 600 "$KEYSTORE_DEST"
+          if [ -n "$STORE_PASS" ]; then echo "::add-mask::$STORE_PASS"; fi
+          if [ -n "$KEY_PASS" ]; then echo "::add-mask::$KEY_PASS"; fi
 
-          echo "[Step 4c] Signing APK with v2 + v3 signature schemes..."
-          export STORE_PASS KEY_PASS
-          "${BUILD_TOOLS_DIR}/apksigner" sign \
-            --ks "$KEYSTORE_DEST" \
-            --ks-key-alias upload \
-            --ks-pass "env:STORE_PASS" \
-            --key-pass "env:KEY_PASS" \
-            --v1-signing-enabled false \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --out "$SIGNED_APK" \
-            "$ALIGNED_APK"
+          echo "KEYSTORE_PATH=$KEYSTORE_DEST" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
 
-          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "$SIGNED_APK"
-          rm -f "$KEYSTORE_DEST"
-          echo "SIGNED_APK=$SIGNED_APK" >> "$GITHUB_ENV"
+      - name: Build Signed Release APK with Gradle
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease \
+            -x lintVitalRelease \
+            --no-daemon \
+            --stacktrace \
+            --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
 
-      # =========================================================================
-      # STEP 5: Name APK from AndroidManifest.xml + App Name (e.g. TV_Google_Map_v1.0.apk)
-      # and Publish Release
-      # =========================================================================
-      - name: "Step 5: Package Final Named APK & Prepare Release"
+      - name: Verify APK Signature & Package Final Named APK
         id: package_release
         run: |
-          set -e
-          eval $(python3 - << 'PYEOF'
-          import os, re, xml.etree.ElementTree as ET
+          set -euo pipefail
+          RAW_APK=$(find app/build/outputs/apk/release -type f -name "*.apk" | sort | head -n 1)
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "::error::Release APK not found in app/build/outputs/apk/release!"
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=$(find "${SDK_ROOT}/build-tools" -type f -name "apksigner" 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            echo "Verifying APK signature with $APKSIGNER..."
+            "$APKSIGNER" verify --verbose --print-certs "$RAW_APK"
+          fi
+
+          export RAW_APK
+          python3 - << 'PYEOF'
+          import os, re, shutil, xml.etree.ElementTree as ET
 
           ANDROID_NS = "http://schemas.android.com/apk/res/android"
           manifest_tree = ET.parse("app/src/main/AndroidManifest.xml")
@@ -743,7 +143,7 @@ jobs:
                       break
 
           sanitized_name = re.sub(r'\s+', '_', app_name.strip())
-          sanitized_name = re.sub(r'[^A-Za-z0-9_.-]', '', sanitized_name)
+          sanitized_name = re.sub(r'[^A-Za-z0-9_.-]', '', sanitized_name) or "App"
 
           ver_name = manifest_root.attrib.get(f"{{{ANDROID_NS}}}versionName", "").strip()
           if not ver_name:
@@ -753,22 +153,19 @@ jobs:
 
           parts = ver_name.split(".")
           short_ver = ".".join(parts[:2]) if len(parts) >= 2 else ver_name
-
           apk_filename = f"{sanitized_name}_v{short_ver}.apk"
-          print(f'APP_DISPLAY_NAME="{app_name}"')
-          print(f'APP_FULL_VERSION="{ver_name}"')
-          print(f'APP_SHORT_VERSION="{short_ver}"')
-          print(f'FINAL_APK_NAME="{apk_filename}"')
+
+          shutil.copy2(os.environ["RAW_APK"], apk_filename)
+          print(f"Packaged release APK: {apk_filename} ({os.path.getsize(apk_filename)} bytes)")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"apk_path={apk_filename}\n")
+              out.write(f"app_display_name={app_name}\n")
+              out.write(f"app_version={ver_name}\n")
+              out.write(f"app_short_version={short_ver}\n")
           PYEOF
-          )
 
-          cp "$SIGNED_APK" "$FINAL_APK_NAME"
-          ls -lh "$FINAL_APK_NAME"
-
-          echo "apk_path=$FINAL_APK_NAME" >> "$GITHUB_OUTPUT"
-          echo "app_display_name=$APP_DISPLAY_NAME" >> "$GITHUB_OUTPUT"
-          echo "app_version=$APP_FULL_VERSION" >> "$GITHUB_OUTPUT"
-          echo "app_short_version=$APP_SHORT_VERSION" >> "$GITHUB_OUTPUT"
+          ls -lh *.apk
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -795,11 +192,11 @@ jobs:
           tag_name: ${{ steps.release_tag.outputs.tag_name }}
           name: "${{ steps.package_release.outputs.app_display_name }} ${{ steps.release_tag.outputs.tag_name }} (v${{ steps.package_release.outputs.app_short_version }})"
           body: |
-            ## 📺 ${{ steps.package_release.outputs.app_display_name }} — 5-Step Low-RAM Release
+            ## 📺 ${{ steps.package_release.outputs.app_display_name }} — Release Build
 
             - **App Name:** ${{ steps.package_release.outputs.app_display_name }}
             - **Version:** ${{ steps.package_release.outputs.app_version }} (`v${{ steps.package_release.outputs.app_short_version }}`)
-            - **Build Pipeline:** Sequential 5-Step (`kotlinc` → `d8` Multidex → `aapt2` → `zipalign` + `apksigner` v2/v3 → Release)
+            - **Build Pipeline:** Official Gradle Release Build (`:app:assembleRelease` + `apksigner` verification)
             - **APK File:** `${{ steps.package_release.outputs.apk_path }}`
           draft: false
           prerelease: false
@@ -808,8 +205,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Cleanup Build Workspace
+      - name: Cleanup Temporary Signing Keystores
         if: always()
         run: |
-          rm -rf "${WORK_DIR}"
-          echo "Cleaned up temporary build workspace."
+          rm -f "${RUNNER_TEMP}/release-upload.jks"
+          if [ "${CREATED_DEBUG_KEYSTORE:-}" = "true" ]; then
+            rm -f "debug.keystore"
+          fi
