@@ -18,13 +18,13 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-release:
     name: Build & Release Android TV APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
 
     steps:
       - name: Checkout Source Code
@@ -38,18 +38,34 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: latest
 
-      - name: Accept Android SDK Licenses & Pre-install SDK
+      - name: Cache Android SDK Platforms & Build Tools
+        id: cache_android_sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-36.1
+            ${{ env.ANDROID_HOME }}/build-tools/36.0.0
+            ${{ env.ANDROID_HOME }}/licenses
+          key: android-sdk-${{ runner.os }}-36.1-36.0.0-v1
+
+      - name: Accept Android SDK Licenses & Install Required SDK
         run: |
+          set -euo pipefail
           set +o pipefail
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           set -o pipefail
-          sdkmanager --install "platform-tools" "build-tools;36.0.0" "platforms;android-36.1" || true
 
-      - name: Make Gradle Wrapper Executable
-        run: chmod +x gradlew
+          if [ ! -d "${ANDROID_HOME}/platforms/android-36.1" ] || [ ! -d "${ANDROID_HOME}/build-tools/36.0.0" ]; then
+            echo "Installing Android SDK build-tools;36.0.0 and platforms;android-36.1..."
+            sdkmanager --install "build-tools;36.0.0" "platforms;android-36.1"
+          else
+            echo "Required Android SDK packages restored from cache."
+          fi
 
-      - name: Set up Gradle & Cache
+      - name: Set up Gradle & Build Cache
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
@@ -69,9 +85,10 @@ jobs:
           fi
 
           KEYSTORE_DEST="${RUNNER_TEMP}/release-upload.jks"
-          if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
-            echo "::notice::Using SIGNING_KEYSTORE_BASE64 from GitHub Secrets."
-            printf '%s' "$SIGNING_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_DEST"
+          CLEAN_KEYSTORE_B64="$(printf '%s' "$SIGNING_KEYSTORE_BASE64" | tr -d '[:space:]')"
+          if [ -n "$CLEAN_KEYSTORE_B64" ]; then
+            echo "::notice::Using release keystore from GitHub Secrets."
+            printf '%s' "$CLEAN_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_DEST"
             STORE_PASS="${SECRET_STORE_PASS}"
             KEY_PASS="${SECRET_KEY_PASS:-$SECRET_STORE_PASS}"
             if [ -z "$STORE_PASS" ]; then
@@ -84,13 +101,19 @@ jobs:
             STORE_PASS="${SECRET_STORE_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
             KEY_PASS="${SECRET_KEY_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
           else
-            echo "::error::No release keystore found in secrets or .system_secure_core_keystore/upload.jks!"
+            echo "::error::No release keystore found in GitHub Secrets or .system_secure_core_keystore/upload.jks!"
             exit 1
           fi
 
           chmod 600 "$KEYSTORE_DEST"
           if [ -n "$STORE_PASS" ]; then echo "::add-mask::$STORE_PASS"; fi
           if [ -n "$KEY_PASS" ]; then echo "::add-mask::$KEY_PASS"; fi
+
+          # Validate keystore & required 'upload' alias before invoking Gradle
+          if ! keytool -list -keystore "$KEYSTORE_DEST" -storepass "$STORE_PASS" -alias "upload" > /dev/null; then
+            echo "::error::Keystore validation failed! Verify the keystore file, password, and 'upload' key alias."
+            exit 1
+          fi
 
           echo "KEYSTORE_PATH=$KEYSTORE_DEST" >> "$GITHUB_ENV"
           echo "STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
@@ -99,12 +122,19 @@ jobs:
       - name: Build Signed Release APK with Gradle
         run: |
           set -euo pipefail
+          chmod +x gradlew
+          WORKERS=$(nproc 2>/dev/null || echo 2)
           ./gradlew :app:assembleRelease \
             -x lintVitalRelease \
-            --no-daemon \
+            --build-cache \
+            --parallel \
+            --no-configuration-cache \
+            --max-workers="$WORKERS" \
+            --console=plain \
             --stacktrace \
-            --max-workers=2 \
-            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+            -Dkotlin.compiler.execution.strategy=daemon \
+            -Dkotlin.daemon.jvmargs="-Xmx1536m -Djava.awt.headless=true -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1024m -XX:+UseG1GC -Djava.awt.headless=true -Dfile.encoding=UTF-8"
 
       - name: Verify APK Signature & Package Final Named APK
         id: package_release
@@ -125,7 +155,7 @@ jobs:
 
           export RAW_APK
           python3 - << 'PYEOF'
-          import os, re, shutil, xml.etree.ElementTree as ET
+          import hashlib, os, re, shutil, xml.etree.ElementTree as ET
 
           ANDROID_NS = "http://schemas.android.com/apk/res/android"
           manifest_tree = ET.parse("app/src/main/AndroidManifest.xml")
@@ -156,16 +186,30 @@ jobs:
           apk_filename = f"{sanitized_name}_v{short_ver}.apk"
 
           shutil.copy2(os.environ["RAW_APK"], apk_filename)
-          print(f"Packaged release APK: {apk_filename} ({os.path.getsize(apk_filename)} bytes)")
+          size_bytes = os.path.getsize(apk_filename)
+          with open(apk_filename, "rb") as f:
+              sha256 = hashlib.sha256(f.read()).hexdigest()
+
+          print(f"Packaged release APK: {apk_filename} ({size_bytes} bytes, sha256={sha256})")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"apk_path={apk_filename}\n")
+              out.write(f"apk_sha256={sha256}\n")
+              out.write(f"apk_size_mb={size_bytes / (1024 * 1024):.2f}\n")
               out.write(f"app_display_name={app_name}\n")
               out.write(f"app_version={ver_name}\n")
               out.write(f"app_short_version={short_ver}\n")
           PYEOF
 
           ls -lh *.apk
+
+          {
+            echo "### Android TV Release Build Summary"
+            echo "- **App:** ${{ steps.package_release.outputs.app_display_name }}"
+            echo "- **Version:** \`${{ steps.package_release.outputs.app_version }}\`"
+            echo "- **APK:** \`${{ steps.package_release.outputs.apk_path }}\` (${{ steps.package_release.outputs.apk_size_mb }} MB)"
+            echo "- **SHA-256:** \`${{ steps.package_release.outputs.apk_sha256 }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -190,12 +234,15 @@ jobs:
         if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         with:
           tag_name: ${{ steps.release_tag.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
           name: "${{ steps.package_release.outputs.app_display_name }} ${{ steps.release_tag.outputs.tag_name }} (v${{ steps.package_release.outputs.app_short_version }})"
           body: |
             ## 📺 ${{ steps.package_release.outputs.app_display_name }} — Release Build
 
             - **App Name:** ${{ steps.package_release.outputs.app_display_name }}
             - **Version:** ${{ steps.package_release.outputs.app_version }} (`v${{ steps.package_release.outputs.app_short_version }}`)
+            - **Size:** ${{ steps.package_release.outputs.apk_size_mb }} MB
+            - **SHA-256:** `${{ steps.package_release.outputs.apk_sha256 }}`
             - **Build Pipeline:** Official Gradle Release Build (`:app:assembleRelease` + `apksigner` verification)
             - **APK File:** `${{ steps.package_release.outputs.apk_path }}`
           draft: false
