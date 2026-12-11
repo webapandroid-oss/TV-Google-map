@@ -24,32 +24,34 @@ jobs:
   build-and-release:
     name: Build & Release Android TV APK
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout Source Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '21'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           cmdline-tools-version: latest
+          packages: ''
 
       - name: Cache Android SDK Platforms & Build Tools
         id: cache_android_sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ env.ANDROID_HOME }}/platforms/android-36.1
             ${{ env.ANDROID_HOME }}/build-tools/36.0.0
+            ${{ env.ANDROID_HOME }}/platform-tools
             ${{ env.ANDROID_HOME }}/licenses
-          key: android-sdk-${{ runner.os }}-36.1-36.0.0-v1
+          key: android-sdk-${{ runner.os }}-36.1-36.0.0-v2
 
       - name: Accept Android SDK Licenses & Install Required SDK
         run: |
@@ -58,17 +60,21 @@ jobs:
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
           set -o pipefail
 
-          if [ ! -d "${ANDROID_HOME}/platforms/android-36.1" ] || [ ! -d "${ANDROID_HOME}/build-tools/36.0.0" ]; then
-            echo "Installing Android SDK build-tools;36.0.0 and platforms;android-36.1..."
-            sdkmanager --install "build-tools;36.0.0" "platforms;android-36.1"
+          if [ ! -f "${ANDROID_HOME}/platforms/android-36.1/android.jar" ] || \
+             [ ! -x "${ANDROID_HOME}/build-tools/36.0.0/apksigner" ] || \
+             [ ! -d "${ANDROID_HOME}/platform-tools" ]; then
+            echo "Installing Android SDK platform-tools, build-tools;36.0.0, and platforms;android-36.1..."
+            set +o pipefail
+            yes | sdkmanager --install "platform-tools" "build-tools;36.0.0" "platforms;android-36.1"
+            set -o pipefail
           else
             echo "Required Android SDK packages restored from cache."
           fi
 
       - name: Set up Gradle & Build Cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-home-cache-cleanup: true
+          cache-cleanup: on-success
 
       - name: Prepare Keystores for Release Signing
         env:
@@ -79,29 +85,49 @@ jobs:
           set -euo pipefail
 
           # Restore debug.keystore from base64 if not present (ignored by .gitignore)
-          if [ ! -f "debug.keystore" ] && [ -f "debug.keystore.base64" ]; then
-            base64 --decode debug.keystore.base64 > debug.keystore
+          if [ ! -f "debug.keystore" ]; then
+            if [ -f "debug.keystore.base64" ]; then
+              tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
+            else
+              keytool -genkeypair -v -keystore debug.keystore -storepass android \
+                -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+                -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            fi
             echo "CREATED_DEBUG_KEYSTORE=true" >> "$GITHUB_ENV"
           fi
 
-          KEYSTORE_DEST="${RUNNER_TEMP}/release-upload.jks"
+          KEYSTORE_DEST="${RUNNER_TEMP}/release-upload.keystore"
           CLEAN_KEYSTORE_B64="$(printf '%s' "$SIGNING_KEYSTORE_BASE64" | tr -d '[:space:]')"
-          if [ -n "$CLEAN_KEYSTORE_B64" ]; then
+
+          if [ -f "keystores/upload.keystore" ]; then
+            echo "::notice::Using consistent release keystore from keystores/upload.keystore."
+            cp "keystores/upload.keystore" "$KEYSTORE_DEST"
+            STORE_PASS="${SECRET_STORE_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
+            KEY_PASS="${SECRET_KEY_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
+          elif [ -f ".system_secure_core_keystore/upload.jks" ]; then
+            echo "::notice::Using fallback release keystore from .system_secure_core_keystore/upload.jks."
+            cp ".system_secure_core_keystore/upload.jks" "$KEYSTORE_DEST"
+            STORE_PASS="${SECRET_STORE_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
+            KEY_PASS="${SECRET_KEY_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
+          elif [ -n "$CLEAN_KEYSTORE_B64" ]; then
             echo "::notice::Using release keystore from GitHub Secrets."
-            printf '%s' "$CLEAN_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_DEST"
+            if ! printf '%s' "$CLEAN_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_DEST"; then
+              echo "::error::Failed to decode SIGNING_KEYSTORE_BASE64! Ensure it is valid base64."
+              exit 1
+            fi
             STORE_PASS="${SECRET_STORE_PASS}"
             KEY_PASS="${SECRET_KEY_PASS:-$SECRET_STORE_PASS}"
             if [ -z "$STORE_PASS" ]; then
               echo "::error::SIGNING_KEYSTORE_BASE64 is set, but KEYSTORE_PASSWORD / STORE_PASSWORD secret is missing!"
               exit 1
             fi
-          elif [ -f ".system_secure_core_keystore/upload.jks" ]; then
-            echo "::notice::Using JKS keystore from .system_secure_core_keystore/upload.jks."
-            cp ".system_secure_core_keystore/upload.jks" "$KEYSTORE_DEST"
-            STORE_PASS="${SECRET_STORE_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
-            KEY_PASS="${SECRET_KEY_PASS:-Tv@Map9#Xz8!Secure_AndroidTV2026}"
           else
-            echo "::error::No release keystore found in GitHub Secrets or .system_secure_core_keystore/upload.jks!"
+            echo "::error::No release keystore found at keystores/upload.keystore, .system_secure_core_keystore/upload.jks, or GitHub Secrets!"
+            exit 1
+          fi
+
+          if [ ! -s "$KEYSTORE_DEST" ]; then
+            echo "::error::Release keystore file is empty!"
             exit 1
           fi
 
@@ -123,7 +149,24 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          WORKERS=$(nproc 2>/dev/null || echo 2)
+
+          CPU_COUNT=$(nproc 2>/dev/null || echo 2)
+          MEM_MB=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 7000)
+
+          if [ "$MEM_MB" -ge 12000 ]; then
+            WORKERS=$(( CPU_COUNT > 4 ? 4 : CPU_COUNT ))
+            GRADLE_JVM_ARGS="-Xmx3g -XX:MaxMetaspaceSize=768m -XX:+UseG1GC -Djava.awt.headless=true -Dfile.encoding=UTF-8"
+            KOTLIN_STRATEGY="daemon"
+            KOTLIN_JVM_ARGS="-Xmx1536m -Djava.awt.headless=true -Dfile.encoding=UTF-8"
+          else
+            WORKERS=$(( CPU_COUNT > 2 ? 2 : CPU_COUNT ))
+            GRADLE_JVM_ARGS="-Xmx2g -XX:MaxMetaspaceSize=640m -XX:+UseG1GC -Djava.awt.headless=true -Dfile.encoding=UTF-8"
+            KOTLIN_STRATEGY="in-process"
+            KOTLIN_JVM_ARGS="-Xmx1g -Djava.awt.headless=true -Dfile.encoding=UTF-8"
+          fi
+
+          echo "Runner resources: ${MEM_MB} MB RAM, ${CPU_COUNT} CPUs -> max-workers=${WORKERS}, kotlin.strategy=${KOTLIN_STRATEGY}"
+
           ./gradlew :app:assembleRelease \
             -x lintVitalRelease \
             --build-cache \
@@ -132,15 +175,18 @@ jobs:
             --max-workers="$WORKERS" \
             --console=plain \
             --stacktrace \
-            -Dkotlin.compiler.execution.strategy=daemon \
-            -Dkotlin.daemon.jvmargs="-Xmx1536m -Djava.awt.headless=true -Dfile.encoding=UTF-8" \
-            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1024m -XX:+UseG1GC -Djava.awt.headless=true -Dfile.encoding=UTF-8"
+            -Dkotlin.compiler.execution.strategy="$KOTLIN_STRATEGY" \
+            -Dkotlin.daemon.jvmargs="$KOTLIN_JVM_ARGS" \
+            -Dorg.gradle.jvmargs="$GRADLE_JVM_ARGS"
 
       - name: Verify APK Signature & Package Final Named APK
         id: package_release
         run: |
           set -euo pipefail
-          RAW_APK=$(find app/build/outputs/apk/release -type f -name "*.apk" | sort | head -n 1)
+          RAW_APK=$(find app/build/outputs/apk/release -type f -name "*.apk" ! -name "*-unsigned.apk" | sort | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK=$(find app/build/outputs/apk/release -type f -name "*.apk" | sort | head -n 1)
+          fi
           if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
             echo "::error::Release APK not found in app/build/outputs/apk/release!"
             exit 1
@@ -151,6 +197,9 @@ jobs:
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
             echo "Verifying APK signature with $APKSIGNER..."
             "$APKSIGNER" verify --verbose --print-certs "$RAW_APK"
+          else
+            echo "::error::apksigner not found in ${SDK_ROOT}/build-tools!"
+            exit 1
           fi
 
           export RAW_APK
@@ -212,11 +261,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Release APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.package_release.outputs.apk_path }}
           path: ${{ steps.package_release.outputs.apk_path }}
+          archive: false
           retention-days: 30
+          if-no-files-found: error
 
       - name: Determine Release Tag
         id: release_tag
@@ -230,9 +280,10 @@ jobs:
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release with APK
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         with:
+          token: ${{ github.token }}
           tag_name: ${{ steps.release_tag.outputs.tag_name }}
           target_commitish: ${{ github.sha }}
           name: "${{ steps.package_release.outputs.app_display_name }} ${{ steps.release_tag.outputs.tag_name }} (v${{ steps.package_release.outputs.app_short_version }})"
@@ -247,15 +298,14 @@ jobs:
             - **APK File:** `${{ steps.package_release.outputs.apk_path }}`
           draft: false
           prerelease: false
+          overwrite_files: true
           fail_on_unmatched_files: true
           files: ${{ steps.package_release.outputs.apk_path }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cleanup Temporary Signing Keystores
         if: always()
         run: |
-          rm -f "${RUNNER_TEMP}/release-upload.jks"
+          rm -f "${RUNNER_TEMP}/release-upload.keystore" "${RUNNER_TEMP}/release-upload.jks"
           if [ "${CREATED_DEBUG_KEYSTORE:-}" = "true" ]; then
             rm -f "debug.keystore"
           fi
